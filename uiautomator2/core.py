@@ -86,6 +86,30 @@ class HTTPResponse:
         return self.content.decode("utf-8", errors="ignore")
 
 
+class DirectHTTPConnection(HTTPConnection):
+    """Direct HTTP connection to u2.jar without ADB tunnel"""
+    def __init__(self, device_ip: str, port=9008):
+        super().__init__(device_ip, port)
+        self.__device_ip = device_ip
+        self.__port = port
+
+    def connect(self):
+        try:
+            # Direct socket connection to device IP
+            import socket
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.settimeout(10)  # 10 seconds timeout
+            self.sock.connect((self.__device_ip, self.__port))
+        except Exception as e:
+            raise HTTPError(f"Unable to connect to uiautomator2 server at {self.__device_ip}:{self.__port}: {e}") from e
+
+    def __enter__(self) -> HTTPConnection:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
 class AdbHTTPConnection(HTTPConnection):
     def __init__(self, device: adbutils.AdbDevice, port=9008):
         super().__init__("localhost", port)
@@ -104,6 +128,53 @@ class AdbHTTPConnection(HTTPConnection):
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
         
+
+def _http_request_direct(device_ip: str, device_port: int, method: str, path: str, data: Optional[Dict[str, Any]] = None, timeout=10.0, print_request: bool = False) -> HTTPResponse:
+    """Send http request directly to uiautomator2 server without ADB"""
+    try:
+        logger.debug("direct http request %s %s %s to %s:%s", method, path, data, device_ip, device_port)
+
+        if print_request:
+            start_time = datetime.datetime.now()
+            current_time = start_time.strftime("%H:%M:%S.%f")[:-3]
+            url = f"http://{device_ip}:{device_port}{path}"
+            fields = [current_time, f"$ curl -X {method}", url]
+            if data:
+                fields.append(f"-d '{json.dumps(data)}'")
+            print(f"# direct http timeout={timeout}")
+            print(" ".join(fields))
+        
+        headers = {
+            'User-Agent': 'uiautomator2',
+            'Accept-Encoding': '',
+            'Content-Type': 'application/json'
+        }
+        with DirectHTTPConnection(device_ip, port=device_port) as conn:
+            conn.timeout = timeout
+            if not data:
+                conn.request(method, path, headers=headers)
+            else:
+                conn.request(method, path, json.dumps(data), headers=headers)
+            _response = conn.getresponse()
+            content = bytearray()
+            while chunk := _response.read(4096):
+                content.extend(chunk)
+            if _response.status != 200:
+                raise HTTPError(f"HTTP request failed: {_response.status} {_response.reason}")
+            response = HTTPResponse(content)
+
+        if print_request:
+            end_time = datetime.datetime.now()
+            current_time = end_time.strftime("%H:%M:%S.%f")[:-3]
+            print(f"{current_time} Response >>>")
+            print(response.text.rstrip())
+            print(f"<<< END timed_used = %.3f\n" % (end_time - start_time).total_seconds())
+        return response
+    except requests.Timeout as e:
+        raise HTTPTimeoutError(f"HTTP request timeout: {e}") from e
+    except requests.RequestException as e:
+        raise HTTPError(f"HTTP request failed: {e}") from e
+
 
 def _http_request(dev: adbutils.AdbDevice, device_port: int, method: str, path: str, data: Optional[Dict[str, Any]] = None, timeout=10.0, print_request: bool = False) -> HTTPResponse:
     """Send http request to uiautomator2 server"""
@@ -158,6 +229,46 @@ def _http_request(dev: adbutils.AdbDevice, device_port: int, method: str, path: 
         raise HTTPError(f"HTTP request failed: {e}") from e
 
 
+def _jsonrpc_call_direct(device_ip: str, device_port: int, method: str, params: Any, timeout: float, print_request: bool) -> Any:
+    """Send jsonrpc call directly to uiautomator2 server
+    
+    Raises:
+        UiAutomationError
+    """
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params
+    }
+    r = _http_request_direct(device_ip, device_port, "POST", "/jsonrpc/0", payload, timeout=timeout, print_request=print_request)
+    data = r.json()
+    if not isinstance(data, dict):
+        raise RPCInvalidError("Unknown RPC error: not a dict")
+    
+    if isinstance(data, dict) and "error" in data:
+        logger.debug("jsonrpc error: %s", data)
+        code = data['error'].get('code')
+        message = data['error'].get('message', '')
+        stacktrace = data['error'].get('data')
+        if "UiAutomation not connected" in r.text:
+            raise UiAutomationNotConnectedError("UiAutomation not connected")
+        if "android.os.DeadObjectException" in message:
+            # https://developer.android.com/reference/android/os/DeadObjectException
+            raise UiAutomationNotConnectedError("android.os.DeadObjectException")
+        if "android.os.DeadSystemRuntimeException" in message:
+            raise UiAutomationNotConnectedError("android.os.DeadSystemRuntimeException")
+        if "UiObjectNotFoundException" in message:
+            raise UiObjectNotFoundError(message, stacktrace)
+        if "RPC stack overflow" in message:
+            raise RPCStackOverflowError(message, stacktrace)
+        raise RPCUnknownError(f"RPC error: {code} {message}", stacktrace)
+    
+    if "result" not in data:
+        raise RPCInvalidError("Unknown RPC error: no result")
+    return data["result"]
+
+
 def _jsonrpc_call(dev: adbutils.AdbDevice, device_port: int, method: str, params: Any, timeout: float, print_request: bool) -> Any:
     """Send jsonrpc call to uiautomator2 server
     
@@ -187,15 +298,63 @@ def _jsonrpc_call(dev: adbutils.AdbDevice, device_port: int, method: str, params
             raise UiAutomationNotConnectedError("android.os.DeadObjectException")
         if "android.os.DeadSystemRuntimeException" in message:
             raise UiAutomationNotConnectedError("android.os.DeadSystemRuntimeException")
-        if "uiautomator.UiObjectNotFoundException" in message:
-            raise UiObjectNotFoundError(code, message, params)
-        if "java.lang.StackOverflowError" in message:
-            raise RPCStackOverflowError(f"StackOverflowError: {message}", params, stacktrace[:1000] + "..." + stacktrace[-1000:])
-        raise RPCUnknownError(f"Unknown RPC error: {code} {message}", params, stacktrace)
+        if "UiObjectNotFoundException" in message:
+            raise UiObjectNotFoundError(message, stacktrace)
+        if "RPC stack overflow" in message:
+            raise RPCStackOverflowError(message, stacktrace)
+        raise RPCUnknownError(f"RPC error: {code} {message}", stacktrace)
     
     if "result" not in data:
-        raise RPCInvalidError("Unknown RPC error: no result field")
+        raise RPCInvalidError("Unknown RPC error: no result")
     return data["result"]
+
+
+class DirectUiautomatorServer(AbstractUiautomatorServer):
+    """Direct uiautomator2 server client without ADB"""
+    _lock = threading.Lock() # thread safe lock
+    
+    def __init__(self, device_ip: str, device_server_port: int = 9008) -> None:
+        """
+        Args:
+            device_ip (str): Device IP address
+            device_server_port (int): u2.jar server port
+        """
+        self.__device_ip = device_ip
+        self.__device_server_port = device_server_port
+        self._debug = False
+        self._process = None  # Not needed for direct connection
+    
+    @property
+    def debug(self) -> bool:
+        return self._debug
+    
+    @debug.setter
+    def debug(self, value: bool):
+        self._debug = value
+    
+    def start_uiautomator(self):
+        """Check if uiautomator2 server is accessible"""
+        if not self._check_alive():
+            raise LaunchUiAutomationError(f"uiautomator2 server not accessible at {self.__device_ip}:{self.__device_server_port}")
+    
+    def _check_alive(self) -> bool:
+        try:
+            response = _http_request_direct(self.__device_ip, self.__device_server_port, "GET", "/ping")
+            return response.content == b"pong"
+        except HTTPError:
+            return False
+    
+    def stop_uiautomator(self, wait=True):
+        """No need to stop for direct connection"""
+        pass
+    
+    def jsonrpc_call(self, method: str, params: Any = None, timeout: float = 10) -> Any:
+        """Send jsonrpc call directly to uiautomator2 server"""
+        try:
+            return _jsonrpc_call_direct(self.__device_ip, self.__device_server_port, method, params, timeout, self._debug)
+        except (HTTPError, UiAutomationNotConnectedError) as e:
+            logger.debug("uiautomator2 is not ok, error: %s", e)
+            raise
 
 
 class BasicUiautomatorServer(AbstractUiautomatorServer):
@@ -228,6 +387,7 @@ class BasicUiautomatorServer(AbstractUiautomatorServer):
             LaunchUiautomatorError: uiautomator2 server not ready
         """
         with self._lock:
+            self._setup_apk()  # Install custom APK first
             self._setup_jar()
             if self._process:
                 if self._process.pool() is not None:
@@ -245,6 +405,63 @@ class BasicUiautomatorServer(AbstractUiautomatorServer):
                 logger.debug("push %s -> %s", jar_path, target_path)
                 self._dev.sync.push(jar_path, target_path, check=True)
     
+    def _setup_apk(self):
+        """Install custom APK with package name com.greenbox.automation"""
+        try:
+            # Check if APK is already installed
+            output = self._dev.shell(["pm", "list", "packages", "com.greenbox.automation"])
+            if "package:com.greenbox.automation" in output:
+                logger.debug("APK com.greenbox.automation already installed")
+                return
+            
+            # Download and install APK from GitHub releases (following original format)
+            logger.info("Installing com.greenbox.automation APK from GitHub releases")
+            self._download_and_install_apk_from_github()
+                
+        except Exception as e:
+            logger.error("Failed to install APK: %s", e)
+            raise
+    
+    def _download_and_install_apk_from_github(self):
+        """Download APK from GitHub releases and install (following original format)"""
+        try:
+            # GitHub releases URL for custom APK (following original format)
+            # Replace with your actual GitHub repository URL
+            github_base_url = os.environ.get('UIAUTOMATOR2_GITHUB_BASEURL', 
+                "https://github.com/LuyenXuanTung/uiautomator-server")
+            apk_version = os.environ.get('UIAUTOMATOR2_APK_VERSION', 'v1.0.0')
+            
+            # Following original format: base_url/releases/download/version/filename
+            apk_url = f"{github_base_url}/releases/download/{apk_version}/app-release.apk"
+            
+            # Download APK to temp directory
+            import tempfile
+            import urllib.request
+            
+            temp_dir = tempfile.gettempdir()
+            apk_filename = "app-release.apk"
+            local_apk_path = os.path.join(temp_dir, apk_filename)
+            
+            logger.info("Downloading APK from: %s", apk_url)
+            urllib.request.urlretrieve(apk_url, local_apk_path)
+            
+            if os.path.exists(local_apk_path):
+                logger.debug("APK downloaded successfully to: %s", local_apk_path)
+                self._dev.install(local_apk_path, nolaunch=True)
+                logger.info("APK com.greenbox.automation installed successfully from GitHub")
+                
+                # Clean up temp file
+                os.remove(local_apk_path)
+            else:
+                raise Exception("Failed to download APK from GitHub")
+                
+        except Exception as e:
+            logger.error("Failed to download APK from GitHub: %s", e)
+            logger.info("Please set environment variables:")
+            logger.info("UIAUTOMATOR2_GITHUB_BASEURL=https://github.com/LuyenXuanTung/uiautomator-server")
+            logger.info("UIAUTOMATOR2_APK_VERSION=v1.0.0")
+            raise
+
     def _check_device_file_hash(self, local_file: Union[str, Path], remote_file: str) -> bool:
         """ check if remote file hash is correct """
         md5 = hashlib.md5()

@@ -45,7 +45,7 @@ class InputMethodMixIn(AbstractShell):
     
     @property
     def __ime_id(self) -> str:
-        return 'com.github.uiautomator/.AdbKeyboard'
+        return 'com.greenbox.automation/.AdbKeyboard'
 
     def set_input_ime(self, enable: bool = True):
         """ Enable of Disable InputIME """
@@ -158,7 +158,7 @@ class InputMethodMixIn(AbstractShell):
             ime_method
 
         Example output:
-            "com.github.uiautomator/.FastInputIME"
+            "com.greenbox.automation/.FastInputIME"
         """
         return self.shell(['settings', 'get', 'secure', 'default_input_method']).output.strip()
         # _INPUT_METHOD_RE = re.compile(r'mCurMethodId=([-_./\w]+)')

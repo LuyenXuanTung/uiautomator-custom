@@ -165,7 +165,7 @@ class _BaseClient(BasicUiautomatorServer):
 
         Orders:
             - stop uiautomator keeper
-            - am force-stop com.github.uiautomator
+            - am force-stop com.greenbox.automation
             - start uiautomator keeper(am instrument -w ...)
             - wait until uiautomator service is ready
         """

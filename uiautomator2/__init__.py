@@ -46,6 +46,7 @@ def enable_pretty_logging(level=logging.DEBUG):
 
     logger.setLevel(level)
 
+
 class _Device(_BaseClient):
     __orientation = (  # device orientation
         (0, "natural", "n", 0), (1, "left", "l", 90),
@@ -456,6 +457,372 @@ class _Device(_BaseClient):
         return UiObject(self, Selector(**kwargs))
 
 
+class DirectDevice:
+    """Direct connection to u2.jar without ADB"""
+    
+    def __init__(self, device_ip: str, device_server_port: int = 9008):
+        """
+        Args:
+            device_ip (str): Device IP address
+            device_server_port (int): u2.jar server port
+        """
+        self.__device_ip = device_ip
+        self.__device_server_port = device_server_port
+        self._debug = False
+        # Initialize with DirectUiautomatorServer instead of BasicUiautomatorServer
+        from uiautomator2.core import DirectUiautomatorServer
+        self._server = DirectUiautomatorServer(device_ip, device_server_port)
+        # Initialize settings like _Device
+        from uiautomator2.settings import Settings
+        self.settings = Settings(self)
+    
+    @property
+    def device_ip(self) -> str:
+        return self.__device_ip
+    
+    @property
+    def device_server_port(self) -> int:
+        return self.__device_server_port
+    
+    def jsonrpc_call(self, method: str, params: Any = None, timeout: float = 10) -> Any:
+        """Send jsonrpc call directly to u2.jar"""
+        return self._server.jsonrpc_call(method, params, timeout)
+    
+    def _check_alive(self) -> bool:
+        """Check if u2.jar server is alive"""
+        return self._server._check_alive()
+    
+    def start_uiautomator(self):
+        """Start u2.jar server (check if accessible)"""
+        self._server.start_uiautomator()
+    
+    def stop_uiautomator(self, wait=True):
+        """Stop u2.jar server (no-op for direct connection)"""
+        self._server.stop_uiautomator(wait)
+    
+    # Window and display methods (same as _Device)
+    def window_size(self):
+        """Get window size via JSON-RPC"""
+        info = self.jsonrpc_call("deviceInfo")
+        return info.get("displayWidth", 1080), info.get("displayHeight", 1920)
+    
+    def screenshot(self, filename: Optional[str] = None, format="pillow", display_id: Optional[int] = None):
+        """Take screenshot via JSON-RPC"""
+        base64_data = self.jsonrpc_call("takeScreenshot", [1, 80])
+        if base64_data:
+            jpg_raw = base64.b64decode(base64_data)
+            pil_img = Image.open(io.BytesIO(jpg_raw))
+        else:
+            raise Exception("Failed to take screenshot")
+        
+        if filename:
+            pil_img.save(filename)
+            return
+        return image_convert(pil_img, format)
+    
+    def dump_hierarchy(self, compressed=False, pretty=False, max_depth: Optional[int] = None) -> str:
+        """Dump window hierarchy via JSON-RPC"""
+        try:
+            if max_depth is None:
+                max_depth = self.settings['max_depth']
+            content = self._do_dump_hierarchy(compressed, max_depth)
+        except HierarchyEmptyError:
+            logger.warning("dump empty, return empty xml")
+            content = '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\' ?>\r\n<hierarchy rotation="0" />'
+        
+        if pretty:
+            root = etree.fromstring(content.encode("utf-8"))
+            content = etree.tostring(root, pretty_print=True, encoding='UTF-8', xml_declaration=True)
+            content = content.decode("utf-8")
+        return content
+    
+    @retry(HierarchyEmptyError, tries=3, delay=1)
+    def _do_dump_hierarchy(self, compressed=False, max_depth=None) -> str:
+        if max_depth is None:
+            max_depth = 50
+        content = self.jsonrpc_call("dumpWindowHierarchy", [compressed, max_depth])
+        if content == "":
+            raise HierarchyEmptyError("dump hierarchy is empty")
+        
+        if '<hierarchy rotation="0" />' in content:
+            logger.debug("dump empty, call clear_traversed_text and retry")
+            raise HierarchyEmptyError("dump hierarchy is empty with no children")
+        return content
+    
+    def implicitly_wait(self, seconds: Optional[float] = None) -> float:
+        """Set default wait timeout"""
+        if seconds:
+            self.settings["wait_timeout"] = seconds
+        return self.settings['wait_timeout']
+    
+    @property
+    def pos_rel2abs(self):
+        """Returns a function which can convert percent size to pixel size"""
+        size = []
+        
+        def _convert(x, y):
+            assert x >= 0
+            assert y >= 0
+            
+            if (x < 1 or y < 1) and not size:
+                size.extend(self.window_size())
+            
+            if x < 1:
+                x = int(size[0] * x)
+            if y < 1:
+                y = int(size[1] * y)
+            return x, y
+        
+        return _convert
+    
+    @contextlib.contextmanager
+    def _operation_delay(self, operation_name: str = None):
+        before, after = self.settings['operation_delay']
+        if operation_name not in self.settings['operation_delay_methods']:
+            before, after = 0, 0
+        
+        if before:
+            logger.debug(f"operation [{operation_name}] pre-delay {before}s")
+            time.sleep(before)
+        yield
+        if after:
+            logger.debug(f"operation [{operation_name}] post-delay {after}s")
+            time.sleep(after)
+    
+    @property
+    def touch(self):
+        """Touch operations"""
+        ACTION_DOWN = 0
+        ACTION_MOVE = 2
+        ACTION_UP = 1
+        
+        obj: "DirectDevice" = self
+        
+        class _Touch(object):
+            def down(self, x, y):
+                x, y = obj.pos_rel2abs(x, y)
+                obj.jsonrpc_call("injectInputEvent", [ACTION_DOWN, x, y, 0])
+                return self
+            
+            def move(self, x, y):
+                x, y = obj.pos_rel2abs(x, y)
+                obj.jsonrpc_call("injectInputEvent", [ACTION_MOVE, x, y, 0])
+                return self
+            
+            def up(self, x, y):
+                x, y = obj.pos_rel2abs(x, y)
+                obj.jsonrpc_call("injectInputEvent", [ACTION_UP, x, y, 0])
+                return self
+            
+            def sleep(self, seconds: float):
+                time.sleep(seconds)
+                return self
+        
+        return _Touch()
+    
+    # Basic UI operations (same as _Device)
+    def click(self, x: Union[float, int], y: Union[float, int]):
+        """Click via JSON-RPC"""
+        x, y = self.pos_rel2abs(x, y)
+        with self._operation_delay("click"):
+            return self.jsonrpc_call("click", [x, y])
+    
+    def double_click(self, x, y, duration=0.1):
+        """Double click position"""
+        x, y = self.pos_rel2abs(x, y)
+        self.touch.down(x, y).up(x, y)
+        time.sleep(duration)
+        self.click(x, y)
+    
+    def long_click(self, x, y, duration: float = .5):
+        """Long click at arbitrary coordinates"""
+        x, y = self.pos_rel2abs(x, y)
+        with self._operation_delay("click"):
+            return self.jsonrpc_call("click", [x, y, int(duration*1000)])
+    
+    def swipe(self, fx, fy, tx, ty, duration: Optional[float] = None, steps: Optional[int] = None):
+        """Swipe via JSON-RPC"""
+        if duration is not None and steps is not None:
+            warnings.warn("duration and steps can not be set at the same time, use steps", UserWarning)
+            duration = None
+        if duration:
+            steps = int(duration * 200)
+        if not steps:
+            from uiautomator2._proto import SCROLL_STEPS
+            steps = SCROLL_STEPS
+        
+        logger.debug("swipe from (%s, %s) to (%s, %s), steps: %d", fx, fy, tx, ty, steps)
+        fx, fy = self.pos_rel2abs(fx, fy)
+        tx, ty = self.pos_rel2abs(tx, ty)
+        steps = max(2, steps)
+        with self._operation_delay("swipe"):
+            return self.jsonrpc_call("swipe", [fx, fy, tx, ty, steps])
+    
+    def swipe_points(self, points: List[Tuple[int, int]], duration: float = 0.5):
+        """Swipe through points"""
+        ppoints = []
+        rel2abs = self.pos_rel2abs
+        for p in points:
+            x, y = rel2abs(p[0], p[1])
+            ppoints.append(x)
+            ppoints.append(y)
+        steps = int(duration / .005)
+        return self.jsonrpc_call("swipePoints", [ppoints, steps])
+    
+    def drag(self, sx, sy, ex, ey, duration=0.5):
+        """Swipe from one point to another point"""
+        rel2abs = self.pos_rel2abs
+        sx, sy = rel2abs(sx, sy)
+        ex, ey = rel2abs(ex, ey)
+        with self._operation_delay("drag"):
+            return self.jsonrpc_call("drag", [sx, sy, ex, ey, int(duration * 200)])
+    
+    # Key operations (same as _Device)
+    def press(self, key: Union[int, str], meta=None):
+        """Press key via JSON-RPC"""
+        with self._operation_delay("press"):
+            if isinstance(key, int):
+                if meta:
+                    return self.jsonrpc_call("pressKeyCode", [key, meta])
+                else:
+                    return self.jsonrpc_call("pressKeyCode", [key])
+            else:
+                return self.jsonrpc_call("pressKey", [key])
+    
+    def long_press(self, key: Union[int, str]):
+        """Long press key"""
+        with self._operation_delay("press"):
+            if isinstance(key, int):
+                self.shell("input keyevent --longpress %d" % key)
+            else:
+                key = key.upper()
+                self.shell(f"input keyevent --longpress {key}")
+    
+    # Device control (same as _Device)
+    def screen_on(self):
+        """Wake up screen"""
+        return self.jsonrpc_call("wakeUp")
+    
+    def screen_off(self):
+        """Sleep screen"""
+        return self.jsonrpc_call("sleep")
+    
+    @property
+    def orientation(self) -> str:
+        """Get device orientation"""
+        __orientation = (
+            (0, "natural", "n", 0), (1, "left", "l", 90),
+            (2, "upsidedown", "u", 180), (3, "right", "r", 270))
+        return __orientation[self.info["displayRotation"]][1]
+    
+    @orientation.setter
+    def orientation(self, value: str):
+        """Set device orientation"""
+        __orientation = (
+            (0, "natural", "n", 0), (1, "left", "l", 90),
+            (2, "upsidedown", "u", 180), (3, "right", "r", 270))
+        for values in __orientation:
+            if value in values:
+                return self.jsonrpc_call("setOrientation", [values[1]])
+        raise ValueError("Invalid orientation.")
+    
+    def freeze_rotation(self, freezed: bool = True):
+        """Freeze rotation"""
+        return self.jsonrpc_call("freezeRotation", [freezed])
+    
+    # Text operations (same as _Device)
+    @property
+    def last_traversed_text(self):
+        """Get last traversed text"""
+        return self.jsonrpc_call("getLastTraversedText")
+    
+    def clear_traversed_text(self):
+        """Clear the last traversed text"""
+        return self.jsonrpc_call("clearLastTraversedText")
+    
+    @property
+    def last_toast(self) -> Optional[str]:
+        """Get last toast message"""
+        return self.jsonrpc_call("getLastToast")
+    
+    def clear_toast(self):
+        """Clear last toast"""
+        return self.jsonrpc_call("clearLastToast")
+    
+    # System operations (same as _Device)
+    def open_notification(self):
+        """Open notification panel"""
+        return self.jsonrpc_call("openNotification")
+    
+    def open_quick_settings(self):
+        """Open quick settings"""
+        return self.jsonrpc_call("openQuickSettings")
+    
+    def open_url(self, url: str):
+        """Open URL"""
+        self.shell(['am', 'start', '-a', 'android.intent.action.VIEW', '-d', url])
+    
+    def exists(self, **kwargs):
+        """Check if element exists"""
+        return self(**kwargs).exists
+    
+    # Clipboard operations (same as _Device)
+    @property
+    def clipboard(self) -> Optional[str]:
+        """Get clipboard text"""
+        return self.jsonrpc_call("getClipboard")
+    
+    @clipboard.setter
+    def clipboard(self, text: str):
+        """Set clipboard text"""
+        self.set_clipboard(text)
+    
+    def set_clipboard(self, text, label=None):
+        """Set clipboard text via JSON-RPC"""
+        return self.jsonrpc_call("setClipboard", [label, text])
+    
+    def clear_text(self):
+        """Clear input text"""
+        return self.jsonrpc_call("clearInputText")
+    
+    def send_keys(self, text: str):
+        """Send text input via JSON-RPC"""
+        self.clipboard = text
+        if self.clipboard != text:
+            raise UiAutomationError("setClipboard failed")
+        return self.jsonrpc_call("pasteClipboard")
+    
+    def keyevent(self, v):
+        """Send keyevent"""
+        v = v.upper()
+        self.shell("input keyevent " + v)
+    
+    # Device info (same as _Device)
+    @property
+    def info(self) -> Dict[str, Any]:
+        """Get device info via JSON-RPC"""
+        return self.jsonrpc_call("deviceInfo")
+    
+    @cached_property
+    def serial(self) -> str:
+        """Get device serial"""
+        return self.__device_ip
+    
+    # UI Object operations (same as _Device)
+    def __call__(self, **kwargs) -> 'UiObject':
+        """Create UiObject for element selection"""
+        return UiObject(self, Selector(**kwargs))
+    
+    # Shell operations (limited)
+    def shell(self, cmdargs: Union[str, List[str]], timeout=60):
+        """Shell command via JSON-RPC - LIMITED in u2.jar"""
+        if isinstance(cmdargs, list):
+            cmd = " ".join(cmdargs)
+        else:
+            cmd = cmdargs
+        return self.jsonrpc_call("shell", [cmd])
+
+
 class _AppMixIn(AbstractShell):
     def session(self, package_name: str, attach: bool = False) -> "Session":
         """
@@ -487,7 +854,7 @@ class _AppMixIn(AbstractShell):
         output = self._compat_shell_ps()
         lines = output.splitlines()
         for line in lines:
-            # line example: u0_a1    1318  123   1010000 27580 SyS_epoll_ 0000000000 S com.github.uiautomator
+            # line example: u0_a1    1318  123   1010000 27580 SyS_epoll_ 0000000000 S com.greenbox.automation
             fields = line.strip().split()
             if len(fields) < 9:
                 continue
@@ -646,7 +1013,7 @@ class _AppMixIn(AbstractShell):
         Returns:
             a list of killed apps
         """
-        our_apps = ['com.github.uiautomator', 'com.github.uiautomator.test']
+        our_apps = ['com.greenbox.automation', 'com.greenbox.automation.test']
         kill_pkgs = set(self.app_list_running()).difference(our_apps +
                                                             excludes)
         for pkg_name in kill_pkgs:
@@ -668,7 +1035,7 @@ class _AppMixIn(AbstractShell):
 
     def app_uninstall_all(self, excludes=[], verbose=False):
         """ Uninstall all apps """
-        our_apps = ['com.github.uiautomator', 'com.github.uiautomator.test']
+        our_apps = ['com.greenbox.automation', 'com.greenbox.automation.test']
         output, _ = self.shell(['pm', 'list', 'packages', '-3'])
         pkgs = re.findall(r'package:([^\s]+)', output)
         pkgs = set(pkgs).difference(our_apps + excludes)
@@ -925,6 +1292,27 @@ class Session(Device):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
+
+def connect_direct(device_ip: str, device_server_port: int = 9008) -> DirectDevice:
+    """
+    Connect directly to u2.jar server without ADB
+    
+    Args:
+        device_ip (str): Device IP address
+        device_server_port (int): u2.jar server port (default: 9008)
+    
+    Returns:
+        DirectDevice
+    
+    Raises:
+        ConnectError
+    
+    Example:
+        connect_direct("192.168.1.100")
+        connect_direct("192.168.1.100", 9008)
+    """
+    return DirectDevice(device_ip, device_server_port)
 
 
 def connect(serial: Union[str, adbutils.AdbDevice] = None) -> Device:

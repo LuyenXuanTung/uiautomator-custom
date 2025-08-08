@@ -35,8 +35,8 @@ def cmd_init(args):
 def cmd_purge(args):
     """remove minicap, minitouch, uiautomator ..."""
     dev = adbutils.adb.device(args.serial)
-    dev.uninstall("com.github.uiautomator")
-    dev.uninstall("com.github.uiautomator.test")
+    dev.uninstall("com.greenbox.automation")
+    dev.uninstall("com.greenbox.automation.test")
     dev.shell(["/data/local/tmp/atx-agent", "server", "--stop"])
     dev.shell(["rm", "/data/local/tmp/atx-agent"])
     logger.info("atx-agent stopped and removed")
@@ -44,9 +44,9 @@ def cmd_purge(args):
     dev.shell(["rm", "/data/local/tmp/minicap.so"])
     dev.shell(["rm", "/data/local/tmp/minitouch"])
     logger.info("minicap, minitouch removed")
-    dev.shell(["pm", "uninstall", "com.github.uiautomator"])
-    dev.shell(["pm", "uninstall", "com.github.uiautomator.test"])
-    logger.info("com.github.uiautomator uninstalled, all done !!!")
+    dev.shell(["pm", "uninstall", "com.greenbox.automation"])
+    dev.shell(["pm", "uninstall", "com.greenbox.automation.test"])
+    logger.info("com.greenbox.automation uninstalled, all done !!!")
 
 
 def cmd_screenshot(args):
