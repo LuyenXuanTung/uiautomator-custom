@@ -40,7 +40,7 @@ def test_input_only():
         print("   Mở text field mới")
         input("   Nhấn Enter khi sẵn sàng...")
         
-        text_to_type = "Phạm Văn Sơn"
+        text_to_type = "Luyen Xuan Tung"
         type_character_by_character(d, text_to_type, delay=0.2)
         
         print("✅ Character-by-character typing completed!")

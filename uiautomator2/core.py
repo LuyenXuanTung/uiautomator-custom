@@ -429,17 +429,17 @@ class BasicUiautomatorServer(AbstractUiautomatorServer):
             # Replace with your actual GitHub repository URL
             github_base_url = os.environ.get('UIAUTOMATOR2_GITHUB_BASEURL', 
                 "https://github.com/LuyenXuanTung/uiautomator-server")
-            apk_version = os.environ.get('UIAUTOMATOR2_APK_VERSION', 'v1.0.0')
+            apk_version = os.environ.get('UIAUTOMATOR2_APK_VERSION', 'v2.0.1')
             
             # Following original format: base_url/releases/download/version/filename
-            apk_url = f"{github_base_url}/releases/download/{apk_version}/app-release.apk"
+            apk_url = f"{github_base_url}/releases/download/{apk_version}/app-uiautomator.apk"
             
             # Download APK to temp directory
             import tempfile
             import urllib.request
             
             temp_dir = tempfile.gettempdir()
-            apk_filename = "app-release.apk"
+            apk_filename = "app-uiautomator.apk"
             local_apk_path = os.path.join(temp_dir, apk_filename)
             
             logger.info("Downloading APK from: %s", apk_url)
@@ -459,7 +459,7 @@ class BasicUiautomatorServer(AbstractUiautomatorServer):
             logger.error("Failed to download APK from GitHub: %s", e)
             logger.info("Please set environment variables:")
             logger.info("UIAUTOMATOR2_GITHUB_BASEURL=https://github.com/LuyenXuanTung/uiautomator-server")
-            logger.info("UIAUTOMATOR2_APK_VERSION=v1.0.0")
+            logger.info("UIAUTOMATOR2_APK_VERSION=v2.0.1")
             raise
 
     def _check_device_file_hash(self, local_file: Union[str, Path], remote_file: str) -> bool:
