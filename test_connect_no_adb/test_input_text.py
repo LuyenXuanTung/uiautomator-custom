@@ -25,7 +25,7 @@ def type_character_by_character(d, text, delay=0.1):
 def test_input_only():
     """Test chỉ nhập text không cần ADB"""
     
-    device_ip = "10.21.1.144"
+    device_ip = "10.21.3.1"
     device_port = 9008
     
     print(f"Testing text input without ADB on {device_ip}:{device_port}")
