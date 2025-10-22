@@ -19,7 +19,7 @@ def test_swipe():
     """Test swipe operation with direct connection"""
     
     # Device IP - thay bằng IP thực của điện thoại
-    device_ip = "10.21.1.144"  # IP của điện thoại bạn
+    device_ip = "10.21.3.1"  # IP của điện thoại bạn
     device_port = 9008  # Default u2.jar port
     
     print(f"Testing swipe on device at {device_ip}:{device_port}")

@@ -17,7 +17,7 @@ import os
 def test_screenshot_and_screen_control():
     """Test screenshot and screen control functions"""
     
-    device_ip = "10.21.1.144"  # Thay bằng IP của bạn
+    device_ip = "10.21.3.1"  # Thay bằng IP của bạn
     device_port = 9008
     
     print(f"Testing screenshot and screen control on {device_ip}:{device_port}")

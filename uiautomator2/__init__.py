@@ -17,20 +17,25 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import adbutils
 from lxml import etree
-from retry import retry
 from PIL import Image
+from retry import retry
 
 from uiautomator2 import xpath
+from uiautomator2._input import InputMethodMixIn
 from uiautomator2._proto import HTTP_TIMEOUT, SCROLL_STEPS, Direction
 from uiautomator2._selector import Selector, UiObject
-from uiautomator2._input import InputMethodMixIn
+from uiautomator2.abstract import AbstractShell, AbstractUiautomatorServer, ShellResponse
+from uiautomator2.base import _BaseClient
 from uiautomator2.exceptions import *
 from uiautomator2.settings import Settings
 from uiautomator2.swipe import SwipeExt
-from uiautomator2.utils import image_convert, list2cmdline, deprecated
+from uiautomator2.utils import deprecated, image_convert, list2cmdline
 from uiautomator2.watcher import WatchContext, Watcher
-from uiautomator2.abstract import AbstractShell, AbstractUiautomatorServer, ShellResponse
-from uiautomator2.base import _BaseClient
+
+import subprocess
+import socket
+import time
+import os
 
 WAIT_FOR_DEVICE_TIMEOUT = int(os.getenv("WAIT_FOR_DEVICE_TIMEOUT", 20))
 
@@ -81,7 +86,7 @@ class _Device(_BaseClient):
                 jpg_raw = base64.b64decode(base64_data)
                 pil_img = Image.open(io.BytesIO(jpg_raw))
             else:
-                pil_img = self._dev.screenshot(display_id=display_id)
+                pil_img = self._dev.screenshot(display_id=0)
         else:
             pil_img = self._dev.screenshot(display_id=display_id)
         
@@ -342,7 +347,7 @@ class _Device(_BaseClient):
     @property
     def orientation(self) -> str:
         '''
-        orienting the devie to left/right or natural.
+        orienting the device to left/right or natural.
         left/l:       rotation=90 , displayRotation=1
         right/r:      rotation=270, displayRotation=3
         natural/n:    rotation=0  , displayRotation=0
@@ -1349,3 +1354,86 @@ def connect_usb(serial: Optional[str] = None) -> Device:
     if not serial:
         serial = adbutils.adb.device()
     return Device(serial)
+
+
+def setup_device_server(adb_path, device_serial):
+    """Setup device server (u2.jar) on specified device. Auto-detects and returns device_ip if successful.
+    
+    Args:
+        adb_path (str): Required path to adb.exe
+        device_serial (str): Required device serial
+    
+    Raises:
+        ValueError: If setup fails or params missing
+    """
+    if not adb_path:
+        raise ValueError("adb_path is required")
+    if not device_serial:
+        raise ValueError("device_serial is required")
+    
+    # Check ADB
+    try:
+        subprocess.run([adb_path, 'version'], capture_output=True, check=True)
+    except:
+        raise ValueError(f"ADB not found at {adb_path}")
+    
+    # Auto-detect IP from serial
+    ip_result = subprocess.run([adb_path, '-s', device_serial, 'shell', 'ip addr show wlan0 | grep inet'], capture_output=True, text=True)
+    device_ip = None
+    for line in ip_result.stdout.split('\n'):
+        if 'inet ' in line and not 'inet6' in line:
+            device_ip = line.split()[1].split('/')[0]
+            break
+    if not device_ip:
+        raise ValueError("Could not detect device IP from serial")
+    
+    # Push u2.jar
+    jar_path = os.path.join(os.path.dirname(__file__), 'assets', 'u2.jar')
+    if not os.path.exists(jar_path):
+        raise ValueError(f"u2.jar not found at {jar_path}")
+    subprocess.run([adb_path, '-s', device_serial, 'push', jar_path, '/data/local/tmp/u2.jar'], check=True)
+    
+    # Start server in background
+    cmd = "CLASSPATH=/data/local/tmp/u2.jar app_process / com.wetest.uia2.Main &"
+    subprocess.run([adb_path, '-s', device_serial, 'shell', cmd], check=True)
+    time.sleep(3)
+    
+    # Check network
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(2)
+    try:
+        sock.connect((device_ip, 9008))
+        sock.close()
+        return device_ip
+    except Exception as e:
+        raise ValueError(f"Server not responding: {e}")
+
+
+def stop_device_server(adb_path, device_serial):
+    """Stop device server (u2.jar) on specified device.
+    
+    Args:
+        adb_path (str): Required path to adb.exe
+        device_serial (str): Required device serial
+    
+    Returns:
+        bool: True if stopped successfully
+    
+    Raises:
+        ValueError: If stop fails or params missing
+    """
+    if not adb_path:
+        raise ValueError("adb_path is required")
+    if not device_serial:
+        raise ValueError("device_serial is required")
+    
+    # Force stop package
+    subprocess.run([adb_path, '-s', device_serial, 'shell', 'am force-stop com.wetest.uia2'], check=True)
+    
+    # Find and kill app_process if running
+    ps_output = subprocess.run([adb_path, '-s', device_serial, 'shell', 'ps | grep app_process'], capture_output=True, text=True)
+    if ps_output.stdout:
+        pid = ps_output.stdout.split()[1]
+        subprocess.run([adb_path, '-s', device_serial, 'shell', 'kill ' + pid], check=True)
+    
+    return True
